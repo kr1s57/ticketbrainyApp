@@ -77,8 +77,10 @@
     respond @kc_admin_hidden 404
 
     # Block Keycloak device-flow phishing and dynamic client registration
-    # before the request reaches Keycloak.
-    @kc_dangerous_flows path_regexp dangerous_flow ^/realms/[^/]+/(device|clients-registrations)(/.*)?$|^/realms/[^/]+/protocol/openid-connect/auth/device$
+    # before the request reaches Keycloak. Also the PAR endpoint, which
+    # TicketBrainy does not use (CVE-2026-112206: unauthenticated heap
+    # exhaustion, fixed in Keycloak 26.8.3; kept closed in depth).
+    @kc_dangerous_flows path_regexp dangerous_flow ^/realms/[^/]+/(device|clients-registrations)(/.*)?$|^/realms/[^/]+/protocol/openid-connect/auth/device$|^/realms/[^/]+/protocol/openid-connect/ext/par(/.*)?$
     respond @kc_dangerous_flows 404
 
     # v1.10.131 fix H-03 : retirer les headers CORS réfléchis par

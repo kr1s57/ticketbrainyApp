@@ -52,6 +52,213 @@ numéro de version inchangé. **Mise à jour à faire sans attendre**, avec
 - La base Keycloak est migrée au premier démarrage (retour en 26.7.x
   impossible sans restauration) : faire une sauvegarde avant la mise à jour.
 
+## [1.11.537] — 2026-12-19
+
+Version de sécurité : Keycloak 26.8.3 et correctifs de l'audit applicatif du
+2026-12-16. Aucun changement de schéma de la base TicketBrainy. S'installe
+par le bouton « Mettre à jour », qui exporte la base avant de redémarrer.
+**Lire « À savoir avant de mettre à jour » : plusieurs comportements
+changent.**
+
+### Sécurité — Keycloak 26.8.2-3 → 26.8.3-0
+
+**Mise à jour à faire sans attendre.** À la main, elle demande
+`--force-recreate` (image Keycloak). La publication porte aussi un
+`proxy/Caddyfile` modifié et un nouveau `scripts/tb-updater.sh`, qui
+doivent partir ensemble.
+
+- **Keycloak 26.8.3** (15 décembre 2026) corrige 37 failles : 23 dans
+  Keycloak, 14 dans ses bibliothèques. Celles qui peuvent toucher une
+  installation TicketBrainy :
+  - prise de contrôle de compte après une connexion par un fournisseur
+    d'identité externe (CVE-2026-127227 ; le titre amont nomme la 26.8.2).
+    **Concerne toute installation où un fournisseur d'identité (Entra,
+    Google, autre OIDC ou SAML) est branché dans le realm.** Un annuaire
+    LDAP ou AD en « User federation » n'est pas concerné ;
+  - prise de contrôle de compte par l'authentificateur WebAuthn sans mot de
+    passe (CVE-2026-114461), si les passkeys sont activées ;
+  - saturation mémoire sans authentification par le point d'entrée PAR
+    (CVE-2026-112206) ;
+  - contournement de l'enrôlement OTP obligatoire par le changement de
+    langue (CVE-2026-114438) ;
+  - e-mail de réinitialisation envoyé à un autre domaine pour une adresse à
+    domaine non ASCII (CVE-2026-133227) ;
+  - élévations de privilèges de comptes d'administration limités
+    (CVE-2026-116468 et suivantes) et pilote PostgreSQL (CVE-2026-107314,
+    CVE-2026-107315).
+- **Image épinglée sur `26.8.3-0`**, reconstruction exacte : l'étiquette
+  `26.8.3` suit les reconstructions. L'OpenJDK embarqué est le 21.0.13.1,
+  le même que `26.8.2-3` : le correctif « Java4Shell » est conservé.
+- **À regarder après la mise à jour** (guide de migration amont, 18
+  changements incompatibles) :
+  - fournisseur OIDC avec « Trust Email » : Keycloak respecte désormais
+    `email_verified=false` reçu du fournisseur. TicketBrainy refuse une
+    connexion SSO dont l'e-mail n'est pas vérifié : si des utilisateurs sont
+    refusés après la mise à jour, c'est la cause à chercher ;
+  - une adresse à domaine non ASCII ne reçoit plus d'e-mail sans l'option
+    « Allow UTF-8 » de la configuration SMTP du realm ;
+  - `keycloak-init` réécrit des clients entiers et Keycloak valide
+    maintenant leurs mappers : lire son journal après le redémarrage.
+- **Avant la mise à jour : une sauvegarde.** Le guide amont n'annonce pas
+  de migration de base pour ce correctif, mais un retour à `26.8.2` après
+  un démarrage en `26.8.3` n'est pas garanti sans restauration. Le bouton
+  « Mettre à jour » exporte la base (schéma Keycloak compris) avant de
+  redémarrer ; pour une mise à jour à la main, faire l'export soi-même.
+- **Point d'entrée PAR fermé** (défense en profondeur) : TicketBrainy
+  n'utilise pas les « pushed authorization requests ». Le chemin
+  `/realms/<realm>/protocol/openid-connect/ext/par` est fermé comme le flux
+  « device » et l'enregistrement dynamique de clients, à trois endroits :
+  - **Caddy** (domaine Keycloak, mode proxy) répond 404. La règle est dans
+    `proxy/Caddyfile` et dans la configuration que `web` pousse à Caddy à
+    chaque démarrage ; c'est cette dernière qui reste en place, et l'image
+    `web` de cette version porte la règle ;
+  - **le garde d'entrée de `web`** ne traite plus ce chemin comme public
+    (redirection vers la connexion) et **son proxy Keycloak** répond 404.
+    Le document de découverte OIDC servi par
+    `web` n'annonce plus ce point d'entrée. Le garde d'entrée ferme aussi
+    le point d'entrée réel du flux « device »
+    (`/protocol/openid-connect/auth/device`), que seul le proxy Keycloak
+    fermait jusque-là.
+  - Rien de cela ne couvre le port direct de Keycloak quand il est publié
+    sur le réseau local (`KC_BIND`) : là, seule la version 26.8.3 protège.
+- **Mode proxy : `web` redémarre une fois de plus pendant cette mise à
+  jour.** Elle change `proxy/Caddyfile`, donc Caddy est recréé et repart sur
+  ce fichier, où `/admin` et `/realms/master` répondent 404 à toutes les
+  adresses. La configuration de `web` (dont la liste d'IP d'administration
+  Keycloak) n'est repoussée à Caddy qu'au démarrage de `web`, ou quand un
+  administrateur enregistre la liste dans Paramètres → Déploiement &
+  Sécurité → Liste blanche (bouton « Enregistrer et recharger Caddy »). Le
+  service de mise à jour redémarre donc désormais `web` après avoir recréé
+  Caddy.
+  - Pour une mise à jour à la main : `docker compose --profile with-proxy
+    up -d --force-recreate caddy`, puis `docker compose restart web`.
+  - **À contrôler si une liste d'IP est configurée** : `web` réessaie
+    pendant 2 à 3 minutes après son démarrage (voir « Corrigé » plus bas).
+    Lire la **dernière** ligne `[kc-allowlist-sync]` du journal de `web`
+    (un redémarrage garde les lignes des démarrages précédents) :
+    - `pushed hardened Caddyfile at startup` : la liste est en place, sauf
+      si la ligne dit `pushed without one` (base illisible : redémarrer
+      `web`) ;
+    - `attempt N/8 failed … retrying` : un nouvel essai est en cours,
+      attendre ;
+    - `giving up after 8 attempts`, `Caddy reload failed at startup` ou
+      `startup sync failed` : aucune poussée n'est confirmée ; tenir la
+      console d'administration Keycloak pour fermée à toutes les adresses.
+      Redémarrer `web`, ou réenregistrer la liste dans l'écran ci-dessus,
+      depuis une adresse qui y figure.
+
+### Sécurité — correctifs de l'audit du 2026-12-16
+
+- **Droits vérifiés côté serveur.** Les actions sur un ticket contrôlent
+  l'accès de l'utilisateur à ce ticket et son rôle ; le relais `/api/ai`
+  fait le même contrôle avant de transmettre. Les réglages sensibles
+  (secrets de boîte, auto-fermeture, Telegram, sauvegarde, OAuth) sont
+  réservés aux rôles prévus.
+- **E-mails entrants hostiles.** Un message ne peut plus geler le service
+  de messagerie ni s'attacher au ticket d'un tiers par son seul numéro ;
+  les réponses automatiques sont bornées ; STARTTLS est exigé hors ports
+  465 et 993 ; 50 pièces jointes au plus par message et 30 Mo au plus par
+  pièce (les pièces écartées sont signalées à l'agent sur le message).
+- **E-mails sortants.** Le nom de l'application, le logo et la couleur de
+  marque sont échappés ou validés dans tous les e-mails.
+- **Connexion locale.** La règle « réseau local ou amorçage » est appliquée
+  côté serveur ; mot de passe de 12 caractères au moins ; même coût de
+  calcul pour un compte inconnu ; refus quand la limite de débit n'est pas
+  vérifiable.
+- **IA.** Les CLI Claude et Codex ne reçoivent plus les secrets du
+  conteneur, et Claude tourne sans outils ni MCP ; le contenu web indexé
+  est confiné, le sujet des e-mails est filtré comme leur corps.
+- **Proxy d'images.** Il se connecte à l'adresse qu'il vient de valider
+  (plus de rebond DNS), en bac à sable et borné dans le temps.
+- **Pièces jointes.** Les chemins sont résolus sur le disque avant
+  téléchargement, visualisation et suppression : un lien symbolique sortant
+  du stockage n'est plus suivi. La suppression définitive d'un ticket efface
+  ses fichiers.
+- **Conteneurs.** Le script d'entrée de `web` et `ai-service` n'écrit plus
+  en root dans le volume des identifiants ; `web` ne reçoit plus le compte
+  d'administration maître de Keycloak.
+- **Mise à jour et sauvegarde.** La liste des clés de publication ne peut
+  plus être vidée ; les archives de sauvegarde ne vont plus dans git et
+  les dossiers de travail de la sauvegarde et de la restauration sont
+  privés ; les scripts de récupération lisent le `.env` sans
+  l'exécuter et demandent le mot de passe au terminal.
+- **Journaux.** Plus de sujet d'e-mail dans les journaux de mail-service,
+  plus de détail d'exception dans trois réponses HTTP de `web`.
+- Non traités par cette version, à la charge de l'exploitant : le
+  renouvellement des secrets, la protection de la clé de signature, et le
+  mode de proxy de confiance, dont le défaut `TRUSTED_PROXY_MODE=legacy`
+  est conservé (tant qu'il l'est, la règle « réseau local » de la
+  connexion locale reste contournable par un en-tête d'adresse forgé).
+
+### Corrigé — poussée de la configuration Caddy au démarrage
+
+- En mode proxy, `web` réessaie désormais de pousser sa configuration à
+  Caddy quand celui-ci n'est pas encore joignable au démarrage (8 essais au
+  plus, sur 2 à 3 minutes), au lieu d'un seul essai dont l'échec passait
+  pour normal dans le journal : sans cette poussée, la console
+  d'administration Keycloak restait fermée à toutes les adresses, liste d'IP
+  enregistrée comprise, jusqu'au redémarrage suivant de `web` ou au prochain
+  enregistrement de la liste dans Paramètres → Déploiement & Sécurité →
+  Liste blanche. L'abandon final est
+  journalisé en erreur, avec le bilan des essais et sans rien affirmer de
+  l'état de Caddy ; une erreur de validation renvoyée par Caddy n'est pas
+  réessayée, et rien ne change en mode LAN. Un Caddy redémarré seul,
+  après le démarrage de `web`, n'est pas rattrapé.
+
+### À savoir avant de mettre à jour
+
+- **La connexion par e-mail et mot de passe est impossible tant que Redis
+  est indisponible** (sauf si les limites de débit de connexion ont été
+  désactivées), et refusée hors réseau local dès qu'un administrateur SSO
+  actif existe. Le SSO Keycloak n'est pas concerné.
+- Connexion locale : l'en-tête Host est comparé exactement aux entrées de
+  `LAN_HOSTS` (port retiré), plus par sous-chaîne ; une entrée partielle ne
+  correspond plus.
+- Un nouveau mot de passe local de moins de 12 caractères est refusé ; les
+  mots de passe existants restent valables.
+- **Messagerie : STARTTLS est exigé** hors ports 465 et 993, pour le
+  service, « Tester la connexion », « Relever maintenant » et la boîte des
+  rapports de sauvegarde. Un serveur IMAP qui ne le propose pas n'est plus
+  relevé, et **plus aucun e-mail ne part par un serveur SMTP qui ne le
+  propose pas**, sauf `MAIL_ALLOW_PLAINTEXT=true`.
+- Un e-mail dont le sujet cite « [Ticket #N] » sans répondre à un message
+  du ticket n'y est rattaché que si son expéditeur y participe déjà
+  (client, ou adresse en De/À/Cc d'un message) ; sinon il ouvre un nouveau
+  ticket.
+- Accusé de réception automatique : plus envoyé aux messages automatiques,
+  listes, rebonds et adresses du type no-reply, et limité à 3 par heure et
+  par expéditeur. Enquête CSAT : une par ticket et par 24 h.
+- Les badges SPF/DKIM/DMARC restent à « none » tant que
+  `TRUSTED_AUTHSERV_IDS` n'est pas renseigné.
+- Rôles : un SUPERVISOR ne peut plus modifier la configuration Telegram ni
+  l'e-mail de sauvegarde, ni déconnecter OAuth. Un AGENT ne peut plus
+  supprimer d'article ni gérer les catégories de la base de connaissances,
+  ni écrire ou supprimer un modèle d'e-mail, et n'a plus accès aux rapports
+  de temps, aux statistiques CSAT ni à la base clients complète.
+- Telegram : seuls les identifiants de chat numériques sont acceptés.
+- IA par CLI : Claude est lancé sans outils ni MCP
+  (`CLAUDE_CLI_ALLOW_TOOLS=true` rétablit l'ancien comportement).
+- La suppression définitive d'un ticket efface ses pièces jointes du disque.
+- Identifiants Claude/Codex : un fichier copié à la main en root dans le
+  volume n'est plus rendu à l'application au redémarrage (le journal le
+  signale).
+- Nouvelles variables du compose : `TRUSTED_AUTHSERV_IDS`,
+  `MAIL_ALLOW_PLAINTEXT`, `CLAUDE_CLI_ALLOW_TOOLS`. Le healthcheck Redis
+  change de forme ; `web` ne reçoit plus `KC_ADMIN_USER` ni
+  `KC_ADMIN_PASSWORD`.
+- Scripts de récupération : le mot de passe est demandé au terminal ; en
+  argument, il reste accepté avec un avertissement, mais refusé sous 12
+  caractères. Ne pas mettre de guillemet dans une valeur entre guillemets
+  du `.env`.
+- Publication (éditeur seulement) : `public-commit.sh` refuse une clé de
+  signature sans phrase secrète, sauf `TB_ALLOW_UNENCRYPTED_KEY=1`.
+- Non vérifié avant publication : Keycloak 26.8.3 et les nouvelles images
+  n'ont pas été démarrés sur un banc d'essai. La plupart des correctifs ont
+  des tests automatiques, mais rien n'a été essayé en conditions réelles :
+  ni le CLI Claude avec ses nouvelles options (s'il ne répond plus, essayer
+  `CLAUDE_CLI_ALLOW_TOOLS=true`), ni les scripts d'entrée dans un conteneur,
+  ni STARTTLS contre un vrai serveur de messagerie.
+
 ## [1.11.536] — 2026-11-27
 
 Mise à jour depuis l'interface : signature des publications. Aucun

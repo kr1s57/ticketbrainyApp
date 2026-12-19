@@ -226,6 +226,16 @@ verify_chain() {
     fi
     cur="$c" last="$c"
   done <<< "$list"
+  # Audit 2026-12-16 (B16) : le commit installe doit lui-meme porter une liste
+  # de cles non vide. Sinon cette mise a jour serait la derniere que
+  # l'instance puisse verifier : toutes les suivantes seraient refusees.
+  # Fichier temporaire puis grep (pas de tube : sous pipefail, un grep -q qui
+  # sort tot peut faire echouer git par SIGPIPE). Une ligne non commentee est
+  # exigee, comme dans public-commit.sh : des commentaires seuls ne sont pas
+  # une cle.
+  if ! git_ show "$target:$SIGNERS_PATH" > "$SIGNERS_TMP" 2>>"$LOG" || ! grep -qE '^[^#[:space:]]' "$SIGNERS_TMP"; then
+    fail signature "le commit ${target:0:12} ne contient plus de cle de publication : mise a jour refusee"
+  fi
   rm -f -- "${SIGNERS_TMP:?}"; SIGNERS_TMP=""
   [ "$last" = "$target" ] || fail signature "verification de la signature incomplete"
   log "signature : $(wc -l <<< "$list") commit(s) verifie(s) jusqu'a ${target:0:12}"
@@ -384,6 +394,25 @@ after_pull() {
       log "recreation forcee : ${recreate[*]}"
       run_timed "$T_UP" "$TB_DOCKER" compose "${PROFILE[@]}" up -d --force-recreate --no-deps "${recreate[@]}" \
         || fail compose_up "$LAST_ERR"
+      # A recreated Caddy starts on the static proxy/Caddyfile. The config
+      # rendered by web (Keycloak admin IP allowlist, its own copy of the
+      # closed paths) is pushed to Caddy when web starts, or when an admin
+      # saves the allowlist in the UI: restart web so it pushes it again.
+      # Without this the Keycloak admin console answers 404 to every
+      # address, allowlisted or not, until one of those two happens.
+      # web retries for 2 to 3 minutes after it starts (8 attempts), and this
+      # script cannot see
+      # the outcome: the LAST "[kc-allowlist-sync]" line of the web log says
+      # it ("pushed hardened Caddyfile at startup" on success). A restart
+      # keeps the container log, so an older success line proves nothing.
+      # No pipe for the membership test: under pipefail, `printf | grep -q`
+      # can report 141 (grep exits at the first match while printf still
+      # writes) and the restart would be skipped without a word.
+      if [[ " ${recreate[*]} " == *" caddy "* ]] && grep -qxF web <<< "$existing"; then
+        log "caddy recree : redemarrage de web pour qu'il repousse sa configuration"
+        run_timed "$T_UP" "$TB_DOCKER" compose "${PROFILE[@]}" restart web \
+          || fail compose_up "$LAST_ERR"
+      fi
     fi
   fi
 
@@ -406,7 +435,7 @@ take_lock() {
 }
 
 main() {
-  local old dirty cur target
+  local old dirty cur target changed
   mkdir -p -- "$UPD_DIR" || exit 1
   cd -- "$TB_DIR" || exit 1
   trap 'on_signal TERM' TERM
@@ -477,7 +506,7 @@ main() {
   old="$(pending_base "$(head_sha)")"
   # Fetch only; the working tree moves after the signature check, and to
   # the exact commit that was checked.
-  run_timed "$T_GIT" "${GIT[@]}" fetch || fail git_pull "$LAST_ERR"
+  run_timed "$T_GIT" "${GIT[@]}" fetch --no-recurse-submodules || fail git_pull "$LAST_ERR"
   target="$(git_ rev-parse --verify -q '@{upstream}^{commit}' 2>>"$LOG")" \
     || fail git_pull "aucune branche distante suivie par la branche courante"
   cur="$(head_sha)"
@@ -488,7 +517,11 @@ main() {
     run_timed "$T_GIT" "${GIT[@]}" merge --ff-only "$target" || fail git_pull "$LAST_ERR"
   fi
 
-  if git_ diff --name-only "$old" HEAD 2>>"$LOG" | grep -qxF 'scripts/tb-updater.sh'; then
+  # No pipe (same reason as the caddy test in after_pull): under pipefail,
+  # `git diff | grep -q` reports 141 when grep exits at its match while git
+  # still writes a long list, and the old script would carry on alone.
+  changed="$(git_ diff --name-only "$old" HEAD 2>>"$LOG")"
+  if grep -qxF 'scripts/tb-updater.sh' <<< "$changed"; then
     log "tb-updater.sh a change : relance sur la nouvelle version"
     exec bash "$TB_DIR/scripts/tb-updater.sh" --resume "$old" "$STARTED"
   fi

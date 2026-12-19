@@ -25,10 +25,15 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --requirepass ${REDIS_PASSWORD}
+    # Audit 2026-12-16 (B15) : le mot de passe n'est plus un argument du
+    # healthcheck (visible dans « ps » et « docker inspect » toutes les 10 s).
+    # redis-cli le lit dans REDISCLI_AUTH.
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -36,7 +41,7 @@ services:
       - internal
 
   migrate:
-    image: ghcr.io/kr1s57/ticketbrainy-migrate:1.11.536@sha256:10b960a2f39933ed36551c5fee15744b0daeb0c9cd677f2c39a60397db3f60fa
+    image: ghcr.io/kr1s57/ticketbrainy-migrate:1.11.537@sha256:4adf0d041ea4790aee9a2ec9cb2026b081aca9402c10a12ecacaefb59f7f249f
     # v1.10.146: raw-SQL migrations first (CREATE EXTENSION vector +
     # AiKnowledgeChunk table), THEN prisma db push for the rest.
     command: sh -c "cd apps/web && node prisma/run-raw-migrations.mjs && npx prisma db push"
@@ -65,7 +70,22 @@ services:
     # OpenJDK 21.0.13.1, correctif de « Java4Shell » (CVE-2026-114938,
     # exécution de code avant authentification). `26.8.2-1`/`-2` et toutes
     # les 26.7.x restent vulnérables.
-    image: quay.io/keycloak/keycloak:26.8.2-3
+    #
+    # SÉCURITÉ (2026-12-18) — 26.8.2-3 → 26.8.3-0. Keycloak 26.8.3 (15 déc.
+    # 2026) corrige 37 failles, 23 dans Keycloak et 14 dans ses
+    # bibliothèques, dont : prise de contrôle de compte après une connexion
+    # par un fournisseur d'identité externe (CVE-2026-127227), prise de
+    # contrôle par l'authentificateur WebAuthn sans mot de passe
+    # (CVE-2026-114461), saturation mémoire sans authentification par le
+    # point d'entrée PAR (CVE-2026-112206), contournement de l'enrôlement
+    # OTP (CVE-2026-114438), pilote PostgreSQL (CVE-2026-107314,
+    # CVE-2026-107315).
+    # Le suffixe `-0` est VOULU : l'étiquette `26.8.3` suit les
+    # reconstructions, `26.8.3-0` non. Empreinte au 2026-12-18 :
+    # sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    # OpenJDK de l'image : 21.0.13.1, le même que `26.8.2-3` — le correctif
+    # Java4Shell est gardé.
+    image: quay.io/keycloak/keycloak:26.8.3-0
     restart: unless-stopped
     entrypoint: ["/opt/keycloak/custom-entry/docker-entrypoint.sh"]
     # v1.10.02: KC_BIND makes the host port bind configurable. Default
@@ -176,8 +196,8 @@ services:
       - internal
 
   web:
-    # version publiee (lue par les installations <= 1.11.536, ne pas retirer) : ghcr.io/kr1s57/ticketbrainy-web:1.11.536
-    image: ghcr.io/kr1s57/ticketbrainy-web:1.11.536@sha256:5b8f384c3ecb8f489b2e755d233e5772b8b57bcfaa8711f5f46c5f11de56c844
+    # version publiee (lue par les installations <= 1.11.536, ne pas retirer) : ghcr.io/kr1s57/ticketbrainy-web:1.11.537
+    image: ghcr.io/kr1s57/ticketbrainy-web:1.11.537@sha256:68e5ce98ea19f638156839cb7e06f0a85f6ca7c363bd4e35f957e05a10d29cb2
     restart: unless-stopped
     # Start as root so docker-claude-init.sh can read host-mounted
     # Claude credentials (owned by root:root on the host) and drop to
@@ -209,9 +229,13 @@ services:
       KEYCLOAK_REALM: ${KEYCLOAK_REALM:-}
       KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-}
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
-      KC_ADMIN_USER: ${KC_ADMIN_USER:-admin}
-      KC_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-}
+      # Audit 2026-12-16 (M17) : KC_ADMIN_USER / KC_ADMIN_PASSWORD ne sont plus
+      # passés à web. Le code ne les lit pas (il utilise les clients de service
+      # admin-read / admin-write) ; les garder ici donnait le contrôle total de
+      # Keycloak à quiconque lit l'environnement du conteneur exposé.
       LAN_HOSTS: ${LAN_HOSTS:-localhost}
+      # Même dérogation que mail-service, pour « tester la connexion ».
+      MAIL_ALLOW_PLAINTEXT: ${MAIL_ALLOW_PLAINTEXT:-}
       VIGILANCE_KEY_URL: ${VIGILANCE_KEY_URL:-https://license.ticketbrainy.com}
       OAUTH_REDIRECT_URL: ${OAUTH_REDIRECT_URL:-}
       UPLOAD_STORAGE_PATH: /data/uploads
@@ -287,7 +311,7 @@ services:
       - internal
 
   ai-service:
-    image: ghcr.io/kr1s57/ticketbrainy-ai:1.11.536@sha256:028f2dc29758dfa5de3fffae92e2facad413fcb2d4584ef0c51649ea696b0a19
+    image: ghcr.io/kr1s57/ticketbrainy-ai:1.11.537@sha256:414c5d7d3008e3b6750d2f250de549e2e31d9067b246ec595569d69fdc5024d5
     restart: unless-stopped
     # Start as root so docker-claude-init.sh can read host-mounted
     # Claude credentials and drop to appuser (uid 1001) via su-exec.
@@ -298,6 +322,9 @@ services:
       INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN}
       APP_URL: ${APP_URL:-http://localhost:3000}
       AI_SERVICE_PORT: "3001"
+      # Audit 2026-12-16 : true = relance le CLI Claude avec ses outils (retour
+      # arrière si le CLI de l'image refuse --tools "" / --strict-mcp-config).
+      CLAUDE_CLI_ALLOW_TOOLS: ${CLAUDE_CLI_ALLOW_TOOLS:-}
       # v1.11.47: cross-process invalidation of the AI provider/API-key cache.
       # ai-service subscribes to the Redis `ai:settings-changed` channel that
       # `web` publishes when an admin changes the provider/key in Settings → AI,
@@ -328,7 +355,7 @@ services:
       - internal
 
   mail-service:
-    image: ghcr.io/kr1s57/ticketbrainy-mail:1.11.536@sha256:36904fe2292386704dbebb80064a746a964ae497fc905625177737b956f201d4
+    image: ghcr.io/kr1s57/ticketbrainy-mail:1.11.537@sha256:5c5df932d990a6eb400ef3ff1edbe3dd203619e5bd2ba6d164951b0ea77216f5
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Europe/Paris}
@@ -336,6 +363,13 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY}
       IMAP_POLL_INTERVAL: ${IMAP_POLL_INTERVAL:-30}
+      # Audit 2026-12-16 : sans ces deux lignes, les variables écrites dans
+      # .env n'atteignaient pas le conteneur (pas d'env_file).
+      # Serveurs dont les en-têtes Authentication-Results sont crus (badges
+      # SPF/DKIM/DMARC). Vide = aucun badge.
+      TRUSTED_AUTHSERV_IDS: ${TRUSTED_AUTHSERV_IDS:-}
+      # true = STARTTLS non exigé (relais interne sans TLS). Déconseillé.
+      MAIL_ALLOW_PLAINTEXT: ${MAIL_ALLOW_PLAINTEXT:-}
       ATTACHMENT_STORAGE_PATH: /data/attachments
       APP_URL: ${APP_URL:-http://localhost:3000}
       AI_SERVICE_URL: http://ai-service:3001
@@ -353,7 +387,7 @@ services:
       - internal
 
   telegram-bot:
-    image: ghcr.io/kr1s57/ticketbrainy-telegram:1.11.536@sha256:ed0677bfea2ddb5d73fca04f8b907762ef21079a03818e92840ad50fb8af5929
+    image: ghcr.io/kr1s57/ticketbrainy-telegram:1.11.537@sha256:06d9e967983d9960bef80b0bf9e8b121c6bdcee31d3088e57d28280f40c02801
     restart: unless-stopped
     environment:
       TZ: ${TZ:-Europe/Paris}

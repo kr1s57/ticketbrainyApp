@@ -161,9 +161,10 @@ show() {
   local key="$1"
   local value
   value=$(grep "^${key}=" "$ENV_FILE" | cut -d= -f2-)
-  local preview="${value:0:12}"
+  # Longueur seulement : afficher 12 caractères révélait les trois quarts
+  # d'un secret de 16 dans le terminal et son historique.
   local len=${#value}
-  printf "  %-23s = %s… (%d chars)\n" "$key" "$preview" "$len"
+  printf "  %-23s = (%d chars)\n" "$key" "$len"
 }
 
 # Final perm tightening — sed -i wrote a fresh inode in some cases.
